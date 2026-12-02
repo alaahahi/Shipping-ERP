@@ -1038,15 +1038,10 @@ class LandTripService
             );
 
             $ids = $requested->pluck('id')->all();
-            $enteredAt = now();
-
-            // Re-stamp entry date for the destination company inventory ("تاريخ الإدخال").
             LandTripCar::query()
                 ->whereIn('id', $ids)
                 ->update([
                     'land_trip_id' => $targetTrip->id,
-                    'created_at' => $enteredAt,
-                    'updated_at' => $enteredAt,
                 ]);
 
             // Consignee often stores the trader name; keep it aligned after ownership moves.
@@ -1303,9 +1298,6 @@ class LandTripService
                 ...$payload,
                 'land_trip_id' => $targetTripId,
             ];
-            if ($companyChanged) {
-                $update['created_at'] = now();
-            }
 
             $car->update($update);
 
