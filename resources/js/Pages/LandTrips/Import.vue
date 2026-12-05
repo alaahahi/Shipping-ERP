@@ -308,11 +308,7 @@ const submitConfirm = () => {
                 </Link>
             </div>
 
-            <PageHeader :title="t('land_trips.import')" :subtitle="t('land_trips.import_help')">
-                <template #actions>
-                    <a :href="route('land-trips.import.template', trip.id)" :class="fbGhostButton">{{ t('land_trips.download_template') }}</a>
-                </template>
-            </PageHeader>
+            <PageHeader :title="t('land_trips.import')" :subtitle="t('land_trips.import_help')" />
 
             <form
                 class="land-trip-import-panel land-trip-import-upload mb-4 w-full max-w-2xl rounded-lg border border-gray-200 p-4 shadow-sm transition-shadow duration-200 hover:shadow-md dark:border-slate-700 dark:shadow-none dark:hover:shadow-none"
@@ -339,6 +335,13 @@ const submitConfirm = () => {
                     >
                         {{ uploadForm.processing ? t('common.saving') : t('land_trips.preview') }}
                     </button>
+                    <a
+                        :href="route('land-trips.import.template', trip.id)"
+                        :class="fbGhostButton"
+                        class="!w-full shrink-0 text-center sm:!w-auto"
+                    >
+                        {{ t('land_trips.download_template') }}
+                    </a>
                 </div>
             </form>
 

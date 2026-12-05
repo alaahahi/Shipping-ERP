@@ -9,6 +9,7 @@ use App\Models\LandTrip;
 use App\Services\LandTripExcelImportService;
 use App\Services\LandTripService;
 use Illuminate\Http\RedirectResponse;
+use Symfony\Component\HttpFoundation\StreamedResponse;
 use Illuminate\Support\Facades\Gate;
 use Inertia\Inertia;
 use Inertia\Response;
@@ -42,6 +43,13 @@ class LandTripImportController extends Controller
             'preview' => $preview,
             'carStatuses' => $this->landTripService->carStatusOptions(),
         ]);
+    }
+
+    public function template(LandTrip $land_trip): StreamedResponse
+    {
+        Gate::authorize('update', $land_trip);
+
+        return $this->importService->downloadTemplate();
     }
 
     public function preview(ImportLandTripCarsRequest $request, LandTrip $land_trip): RedirectResponse

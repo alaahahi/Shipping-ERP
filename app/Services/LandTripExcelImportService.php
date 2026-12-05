@@ -38,7 +38,6 @@ class LandTripExcelImportService
         $sheet = $spreadsheet->getActiveSheet();
         $sheet->setTitle('Car Import');
         $sheet->fromArray(['Vehicle Model', 'VIN', 'CMR', 'Color', 'Year', 'Consignee', 'Status', 'Notes'], null, 'A1');
-        $sheet->fromArray(['2025 Toyota Corolla', 'JTDBR32E720123456', 'BL-12345', 'White', 2025, 'Consignee name', '', ''], null, 'A2');
         $sheet->getStyle('A1:H1')->getFont()->setBold(true);
         foreach (range('A', 'H') as $column) {
             $sheet->getColumnDimension($column)->setAutoSize(true);
@@ -403,7 +402,7 @@ class LandTripExcelImportService
                 'file' => 'The spreadsheet needs a header row with a recognized VIN or Chassis column. Download the import template to see the standard format.',
             ]);
         }
-        $columns = $this->completeColumns($columns, $raw, $headerRowNumber);
+        $columns = $this->completeColumns($columns);
         $consignee = $defaultConsignee ?: ($trip->company?->name ?? 'Consignee');
         $extracted = [];
 
@@ -445,7 +444,7 @@ class LandTripExcelImportService
                 'cmr_waybill' => $this->sanitizeCmr($cmr),
                 'chassis_no' => $chassis,
                 'status_text' => $statusText,
-                'consignee_name' => $consignee,
+                'consignee_name' => $this->cell($cells, $columns['consignee'] ?? null) ?: $consignee,
             ];
         }
 
@@ -673,80 +672,15 @@ class LandTripExcelImportService
         return null;
     }
 
-    /**
-     * @param  array<string, int>|null  $columns
-     * @param  list<array{row_number: int, cells: list<string>}>  $raw
-     * @return array<string, int>
-     */
-    private function completeColumns(?array $columns, array $raw, ?int $headerRowNumber): array
+    private function completeColumns(?array $columns): array
     {
-        $columns ??= [];
-        $inferred = $this->inferColumns($raw, $headerRowNumber);
-
-        foreach ($inferred as $key => $index) {
-            if (! isset($columns[$key])) {
-                $columns[$key] = $index;
-            }
-        }
-
-        if (! isset($columns['status'])) {
-            $columns['status'] = ($columns['vin'] ?? 3) + 1;
-        }
-
-        return $columns;
+        return $columns ?? [];
     }
 
     /**
      * @param  list<array{row_number: int, cells: list<string>}>  $raw
      * @return array<string, int>
      */
-    private function inferColumns(array $raw, ?int $headerRowNumber): array
-    {
-        $serialLike = 0;
-        $vinAt = [2 => 0, 3 => 0];
-        $samples = 0;
-
-        foreach ($raw as $item) {
-            if ($item['row_number'] === $headerRowNumber) {
-                continue;
-            }
-
-            $cells = $item['cells'];
-            if ($this->isEmptyRow($cells) || $this->looksLikeConsigneeHeader($cells) || $this->looksLikeSummaryRow($cells)) {
-                continue;
-            }
-
-            $samples++;
-            if (preg_match('/^\d{1,4}$/', $cells[0] ?? '')) {
-                $serialLike++;
-            }
-            if ($this->validChassis($cells[3] ?? '') !== null) {
-                $vinAt[3]++;
-            }
-            if ($this->validChassis($cells[2] ?? '') !== null) {
-                $vinAt[2]++;
-            }
-        }
-
-        if ($samples > 0 && $serialLike >= ($samples / 2) && $vinAt[3] >= $vinAt[2]) {
-            return [
-                'serial' => 0,
-                'model' => 1,
-                'cmr' => 2,
-                'vin' => 3,
-                'status' => 4,
-            ];
-        }
-
-        return [
-            'model' => 0,
-            'cmr' => 1,
-            'vin' => 2,
-            'serial' => 3,
-            'status' => 4,
-        ];
-    }
-
     /**
      * @param  list<string>  $cells
      */
