@@ -13,6 +13,7 @@ use Barryvdh\DomPDF\Facade\Pdf;
 use Illuminate\Http\Response;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
@@ -31,6 +32,23 @@ class LandTripExcelImportService
     public const SESSION_TRIP_ID = 'land_trips.import_trip_id';
 
     public const SHEET_NAME = 'Sorted Inventory';
+
+    public function downloadTemplate(): StreamedResponse
+    {
+        $spreadsheet = new Spreadsheet;
+        $sheet = $spreadsheet->getActiveSheet();
+        $sheet->setTitle('Car Import');
+        $sheet->fromArray(['Vehicle Model', 'VIN', 'CMR', 'Color', 'Year', 'Consignee', 'Status', 'Notes'], null, 'A1');
+        $sheet->fromArray(['2025 Toyota Corolla', 'JTDBR32E720123456', 'BL-12345', 'White', 2025, 'Consignee name', '', ''], null, 'A2');
+        $sheet->getStyle('A1:H1')->getFont()->setBold(true);
+        foreach (range('A', 'H') as $column) $sheet->getColumnDimension($column)->setAutoSize(true);
+
+        return response()->streamDownload(function () use ($spreadsheet): void {
+            (new Xlsx($spreadsheet))->save('php://output');
+        }, 'land-trip-car-import-template.xlsx', [
+            'Content-Type' => 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        ]);
+    }
 
     public function __construct(
         private readonly LandTripService $landTripService,
@@ -55,6 +73,40 @@ class LandTripExcelImportService
             'path' => $path,
             'original_name' => $file->getClientOriginalName(),
         ];
+    }
+
+    /** Fetch a publicly readable Google Sheet tab as CSV and stage it for the regular preview. */
+    public function storeGoogleSheet(string $url, LandTrip $trip, User $actor): array
+    {
+        preg_match('~^https://docs\.google\.com/spreadsheets/d/([A-Za-z0-9_-]+)~', $url, $idMatch);
+        parse_str((string) parse_url($url, PHP_URL_QUERY), $query);
+        $spreadsheetId = $idMatch[1] ?? null;
+        $gid = isset($query['gid']) && ctype_digit((string) $query['gid']) ? (string) $query['gid'] : '0';
+
+        if (! $spreadsheetId) {
+            throw ValidationException::withMessages(['spreadsheet_url' => 'Enter a valid Google Sheets link.']);
+        }
+
+        $response = Http::accept('text/csv')->timeout(25)->get(
+            "https://docs.google.com/spreadsheets/d/{$spreadsheetId}/export",
+            ['format' => 'csv', 'gid' => $gid],
+        );
+
+        if (! $response->successful() || ! str_contains(strtolower($response->header('Content-Type', '')), 'text/csv')) {
+            throw ValidationException::withMessages([
+                'spreadsheet_url' => 'Google Sheet could not be read. Share it as Viewer with anyone who has the link, then try again.',
+            ]);
+        }
+
+        $path = "land-trip-imports/{$actor->id}/google-sheet-".Str::uuid().'.csv';
+        Storage::disk('local')->put($path, $response->body());
+        session([
+            self::SESSION_PATH => $path,
+            self::SESSION_NAME => 'Google Sheet · '.($trip->cmr_number ?: 'Discharge'),
+            self::SESSION_TRIP_ID => $trip->id,
+        ]);
+
+        return ['path' => $path, 'original_name' => session(self::SESSION_NAME)];
     }
 
     public function forgetUpload(): void
@@ -209,7 +261,7 @@ class LandTripExcelImportService
         $parsed = $this->parseFile(Storage::disk('local')->path($path), $trip);
 
         return [
-            'original_name' => session(self::SESSION_NAME),
+            'original_name' => session(self::SESSION_NAME) ?: 'Google Sheet',
             'default_consignee' => $parsed['default_consignee'],
             'occupied_chassis' => array_keys($this->occupiedElsewhere($trip)),
             'company_chassis' => array_keys($this->occupiedOnCompany($trip)),
@@ -349,6 +401,10 @@ class LandTripExcelImportService
         $sheet = $spreadsheet->getSheetByName('Sorted Inventory') ?? $spreadsheet->getSheet(0);
         $rows = $sheet->toArray(null, true, true, false);
 
+        if ($this->looksLikeDischargeSheet($rows)) {
+            return $this->parseDischargeSheet($rows, $trip);
+        }
+
         $raw = [];
         foreach ($rows as $index => $row) {
             $raw[] = [
@@ -379,6 +435,11 @@ class LandTripExcelImportService
             }
         }
 
+        if ($columns === null || ! isset($columns['vin'])) {
+            throw ValidationException::withMessages([
+                'file' => 'The spreadsheet needs a header row with a recognized VIN or Chassis column. Download the import template to see the standard format.',
+            ]);
+        }
         $columns = $this->completeColumns($columns, $raw, $headerRowNumber);
         $consignee = $defaultConsignee ?: ($trip->company?->name ?? 'Consignee');
         $extracted = [];
@@ -490,6 +551,80 @@ class LandTripExcelImportService
         ];
     }
 
+    /** @param list<array<int, mixed>> $rows */
+    private function looksLikeDischargeSheet(array $rows): bool
+    {
+        foreach ($rows as $row) {
+            $cells = array_map(static fn ($value) => mb_strtolower(trim((string) ($value ?? ''))), $row);
+            if (in_array('vehicles', $cells, true) && in_array('vin', $cells, true) && in_array('bl', $cells, true)
+                && (in_array('company name', $cells, true) || in_array('konteyner no', $cells, true))) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * The Discharge tab repeats a header for each shipment; spreadsheet merged cells leave
+     * consignee and destination blank on some vehicle rows, so carry those values forward.
+     * @param list<array<int, mixed>> $rows
+     */
+    private function parseDischargeSheet(array $rows, LandTrip $trip): array
+    {
+        $columns = null;
+        $consignee = null;
+        $destination = '';
+        $raw = [];
+
+        foreach ($rows as $rowIndex => $row) {
+            $cells = array_map(static fn ($value) => trim((string) ($value ?? '')), $row);
+            $lower = array_map(static fn ($value) => mb_strtolower($value), $cells);
+            if (in_array('vehicles', $lower, true) && in_array('vin', $lower, true) && in_array('bl', $lower, true)
+                && (in_array('company name', $lower, true) || in_array('konteyner no', $lower, true))) {
+                $columns = [];
+                foreach ($lower as $index => $value) {
+                    if (in_array($value, ['vehicles', 'vehicle'], true)) $columns['model'] = $index;
+                    if ($value === 'vin') $columns['vin'] = $index;
+                    if ($value === 'bl') $columns['cmr'] = $index;
+                    if (str_contains($value, 'konteyner')) $columns['container'] = $index;
+                    if ($value === 'company name') $columns['consignee'] = $index;
+                    if ($value === 'destination') $columns['destination'] = $index;
+                }
+                continue;
+            }
+
+            if (! $columns || ! isset($columns['vin'])) continue;
+            $value = static fn (string $key): string => trim((string) ($cells[$columns[$key]] ?? ''));
+            $vin = $value('vin');
+            if ($vin === '' || ! preg_match('/[A-Za-z0-9]{12,}/', $vin)) continue;
+
+            $consigneeCell = $value('consignee');
+            if ($consigneeCell !== '') $consignee = $consigneeCell;
+            $destinationCell = $value('destination');
+            if ($destinationCell !== '') $destination = $destinationCell;
+            $model = $value('model');
+            $extras = array_filter([$value('container') ? 'Container '.$value('container') : '', $destination ? 'Destination '.$destination : '']);
+            $description = trim($model.' '.implode(' · ', $extras));
+            $raw[] = [
+                'row_number' => $rowIndex + 1,
+                'model' => $model,
+                'description' => $description,
+                'notes' => $value('container') ? 'Container '.$value('container').($destination ? ' · Destination '.$destination : '') : ($destination ? 'Destination '.$destination : ''),
+                'cmr_waybill' => $value('cmr'),
+                'chassis_no' => $vin,
+                'consignee_name' => $consignee ?: ($trip->company?->name ?? 'Consignee'),
+                'status_text' => '', 'color' => '', 'year' => null,
+            ];
+        }
+
+        $evaluated = $this->evaluateRows($trip, $raw);
+        return [
+            'default_consignee' => $consignee ?: ($trip->company?->name ?? null),
+            ...$evaluated,
+        ];
+    }
+
     /**
      * @param  array<string, mixed>  $row
      */
@@ -598,13 +733,7 @@ class LandTripExcelImportService
     private function isHeaderRow(array $cells): bool
     {
         foreach ($cells as $cell) {
-            $value = strtolower($cell);
-            if (
-                str_contains($value, 'vehicle model')
-                || str_contains($value, 'vin number')
-                || preg_match('/\bvin\b/', $value)
-                || (str_contains($value, 'cmr') && str_contains($value, 'waybill'))
-            ) {
+            if ($this->columnKey($cell) !== null) {
                 return true;
             }
         }
@@ -621,28 +750,36 @@ class LandTripExcelImportService
         $map = [];
 
         foreach ($cells as $index => $cell) {
-            $value = strtolower(trim($cell));
-
-            if (str_contains($value, 'vehicle model') || $value === 'car name' || $value === 'model' || str_contains($value, 'موديل') || str_contains($value, 'مۆدێل')) {
-                $map['model'] = $index;
-            } elseif (str_contains($value, 'color') || str_contains($value, 'colour') || str_contains($value, 'لون') || str_contains($value, 'ڕەنگ') || str_contains($value, 'رەنگ')) {
-                $map['color'] = $index;
-            } elseif ($value === 'year' || str_contains($value, 'model year') || str_contains($value, 'سنة') || str_contains($value, 'ساڵ') || str_contains($value, 'سال')) {
-                $map['year'] = $index;
-            } elseif (str_contains($value, 'cmr') || str_contains($value, 'waybill')) {
-                $map['cmr'] = $index;
-            } elseif (preg_match('/\bvin\b/', $value) || str_contains($value, 'chassis')) {
-                $map['vin'] = $index;
-            } elseif ($value === '#' || $value === 'no' || $value === 'no.') {
-                $map['serial'] = $index;
-            } elseif (str_contains($value, 'status') || str_contains($value, 'location')) {
-                $map['status'] = $index;
-            } elseif (str_contains($value, 'note') || str_contains($value, 'ملاحظ') || str_contains($value, 'تێبینی')) {
-                $map['notes'] = $index;
-            }
+            $key = $this->columnKey($cell);
+            if ($key !== null) $map[$key] = $index;
         }
 
         return $map;
+    }
+
+    private function columnKey(string $header): ?string
+    {
+        $value = mb_strtolower(trim($header));
+        $value = preg_replace('/[^\pL\pN]+/u', ' ', $value) ?? $value;
+        $value = trim($value);
+        $aliases = [
+            'model' => ['vehicle model', 'vehicle', 'vehicles', 'car name', 'model', 'موديل', 'مۆدێل', 'موديل السيارة'],
+            'vin' => ['vin', 'vin number', 'chassis', 'chassis no', 'chassis number', 'رقم الشاصي', 'الشاصي'],
+            'cmr' => ['cmr', 'cmr waybill', 'waybill', 'bl', 'bill of lading'],
+            'color' => ['color', 'colour', 'لون', 'ڕەنگ', 'رەنگ'],
+            'year' => ['year', 'model year', 'سنة', 'ساڵ', 'سال'],
+            'serial' => ['#', 'no', 'no number', 'serial'],
+            'status' => ['status', 'location', 'location status'],
+            'notes' => ['note', 'notes', 'ملاحظات', 'ملاحظە'],
+            'consignee' => ['consignee', 'company name', 'shipper', 'المستلم', 'اسم الشركة'],
+        ];
+        foreach ($aliases as $key => $values) {
+            foreach ($values as $alias) {
+                if ($value === mb_strtolower($alias)) return $key;
+            }
+        }
+
+        return null;
     }
 
     /**

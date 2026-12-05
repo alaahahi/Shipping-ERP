@@ -26,6 +26,7 @@ let nextUid = 1;
 
 const uploadForm = useForm({
     file: null,
+    spreadsheet_url: '',
 });
 
 const confirmForm = useForm({
@@ -216,7 +217,12 @@ const onFileChange = (event) => {
 };
 
 const submitPreview = () => {
-    uploadForm.post(route('land-trips.import.preview', props.trip.id), { forceFormData: true });
+    if (uploadForm.file && uploadForm.spreadsheet_url) {
+        uploadForm.spreadsheet_url = '';
+    }
+    uploadForm.post(route('land-trips.import.preview', props.trip.id), {
+        forceFormData: Boolean(uploadForm.file),
+    });
 };
 
 const addRow = () => {
@@ -262,6 +268,7 @@ const resetPreview = () => {
     nextUid = 1;
     rows.value = [];
     uploadForm.file = null;
+    uploadForm.spreadsheet_url = '';
     if (fileInput.value) {
         fileInput.value.value = '';
     }
@@ -308,7 +315,11 @@ const submitConfirm = () => {
                 </Link>
             </div>
 
-            <PageHeader :title="t('land_trips.import')" :subtitle="t('land_trips.import_help')" />
+            <PageHeader :title="t('land_trips.import')" :subtitle="t('land_trips.import_help')">
+                <template #actions>
+                    <a :href="route('land-trips.import.template', trip.id)" :class="fbGhostButton">{{ t('land_trips.download_template') }}</a>
+                </template>
+            </PageHeader>
 
             <form
                 class="land-trip-import-panel land-trip-import-upload mb-4 w-full max-w-2xl rounded-lg border border-gray-200 p-4 shadow-sm transition-shadow duration-200 hover:shadow-md dark:border-slate-700 dark:shadow-none dark:hover:shadow-none"
@@ -325,7 +336,7 @@ const submitConfirm = () => {
                             :class="[fbInput, 'land-trip-import-file']"
                             @change="onFileChange"
                         />
-                        <InputError :message="uploadForm.errors.file" />
+                        <InputError :message="uploadForm.errors.file || uploadForm.errors.spreadsheet_url" />
                     </div>
                     <button
                         type="submit"
@@ -334,6 +345,18 @@ const submitConfirm = () => {
                         :disabled="uploadForm.processing || !uploadForm.file"
                     >
                         {{ uploadForm.processing ? t('common.saving') : t('land_trips.preview') }}
+                    </button>
+                </div>
+                <div class="my-3 flex items-center gap-3 text-xs text-gray-500"><span class="h-px flex-1 bg-gray-200" />{{ t('land_trips.or') }}<span class="h-px flex-1 bg-gray-200" /></div>
+                <div class="flex flex-col gap-3 sm:flex-row sm:items-end">
+                    <div class="min-w-0 flex-1">
+                        <label :class="fbLabel" for="land-trip-google-sheet-url">{{ t('land_trips.google_sheet_url') }}</label>
+                        <input id="land-trip-google-sheet-url" v-model="uploadForm.spreadsheet_url" type="url" :class="fbInput" placeholder="https://docs.google.com/spreadsheets/d/..." />
+                        <p class="mt-1 text-xs text-gray-500">{{ t('land_trips.google_sheet_help') }}</p>
+                        <InputError :message="uploadForm.errors.spreadsheet_url" />
+                    </div>
+                    <button type="submit" :class="fbButton" class="!w-full shrink-0 sm:!w-auto" :disabled="uploadForm.processing || !uploadForm.spreadsheet_url">
+                        {{ uploadForm.processing ? t('common.saving') : t('land_trips.read_sheet') }}
                     </button>
                 </div>
             </form>
