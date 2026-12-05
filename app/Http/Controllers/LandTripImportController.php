@@ -9,7 +9,6 @@ use App\Models\LandTrip;
 use App\Services\LandTripExcelImportService;
 use App\Services\LandTripService;
 use Illuminate\Http\RedirectResponse;
-use Symfony\Component\HttpFoundation\StreamedResponse;
 use Illuminate\Support\Facades\Gate;
 use Inertia\Inertia;
 use Inertia\Response;
@@ -45,22 +44,11 @@ class LandTripImportController extends Controller
         ]);
     }
 
-    public function template(LandTrip $land_trip): StreamedResponse
-    {
-        Gate::authorize('update', $land_trip);
-
-        return $this->importService->downloadTemplate();
-    }
-
     public function preview(ImportLandTripCarsRequest $request, LandTrip $land_trip): RedirectResponse
     {
         Gate::authorize('update', $land_trip);
 
-        if ($request->filled('spreadsheet_url')) {
-            $this->importService->storeGoogleSheet($request->string('spreadsheet_url')->toString(), $land_trip, $request->user());
-        } else {
-            $this->importService->storeUpload($request->file('file'), $land_trip, $request->user());
-        }
+        $this->importService->storeUpload($request->file('file'), $land_trip, $request->user());
 
         return redirect()
             ->route('land-trips.import', $land_trip)

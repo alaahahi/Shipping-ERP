@@ -212,7 +212,6 @@ Route::middleware(['auth', 'verified'])->group(function () {
         ->name('land-trips.companies.driver-payments.attachment.update');
     Route::resource('land-trips', LandTripController::class);
     Route::get('/land-trips/{land_trip}/import', [LandTripImportController::class, 'create'])->name('land-trips.import');
-    Route::get('/land-trips/{land_trip}/import/template', [LandTripImportController::class, 'template'])->name('land-trips.import.template');
     Route::post('/land-trips/{land_trip}/import/preview', [LandTripImportController::class, 'preview'])->name('land-trips.import.preview');
     Route::post('/land-trips/{land_trip}/import/reset', [LandTripImportController::class, 'reset'])->name('land-trips.import.reset');
     Route::post('/land-trips/{land_trip}/import/confirm', [LandTripImportController::class, 'confirm'])->name('land-trips.import.confirm');

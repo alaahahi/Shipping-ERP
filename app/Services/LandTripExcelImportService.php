@@ -13,7 +13,6 @@ use Barryvdh\DomPDF\Facade\Pdf;
 use Illuminate\Http\Response;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
@@ -41,7 +40,9 @@ class LandTripExcelImportService
         $sheet->fromArray(['Vehicle Model', 'VIN', 'CMR', 'Color', 'Year', 'Consignee', 'Status', 'Notes'], null, 'A1');
         $sheet->fromArray(['2025 Toyota Corolla', 'JTDBR32E720123456', 'BL-12345', 'White', 2025, 'Consignee name', '', ''], null, 'A2');
         $sheet->getStyle('A1:H1')->getFont()->setBold(true);
-        foreach (range('A', 'H') as $column) $sheet->getColumnDimension($column)->setAutoSize(true);
+        foreach (range('A', 'H') as $column) {
+            $sheet->getColumnDimension($column)->setAutoSize(true);
+        }
 
         return response()->streamDownload(function () use ($spreadsheet): void {
             (new Xlsx($spreadsheet))->save('php://output');
@@ -73,40 +74,6 @@ class LandTripExcelImportService
             'path' => $path,
             'original_name' => $file->getClientOriginalName(),
         ];
-    }
-
-    /** Fetch a publicly readable Google Sheet tab as CSV and stage it for the regular preview. */
-    public function storeGoogleSheet(string $url, LandTrip $trip, User $actor): array
-    {
-        preg_match('~^https://docs\.google\.com/spreadsheets/d/([A-Za-z0-9_-]+)~', $url, $idMatch);
-        parse_str((string) parse_url($url, PHP_URL_QUERY), $query);
-        $spreadsheetId = $idMatch[1] ?? null;
-        $gid = isset($query['gid']) && ctype_digit((string) $query['gid']) ? (string) $query['gid'] : '0';
-
-        if (! $spreadsheetId) {
-            throw ValidationException::withMessages(['spreadsheet_url' => 'Enter a valid Google Sheets link.']);
-        }
-
-        $response = Http::accept('text/csv')->timeout(25)->get(
-            "https://docs.google.com/spreadsheets/d/{$spreadsheetId}/export",
-            ['format' => 'csv', 'gid' => $gid],
-        );
-
-        if (! $response->successful() || ! str_contains(strtolower($response->header('Content-Type', '')), 'text/csv')) {
-            throw ValidationException::withMessages([
-                'spreadsheet_url' => 'Google Sheet could not be read. Share it as Viewer with anyone who has the link, then try again.',
-            ]);
-        }
-
-        $path = "land-trip-imports/{$actor->id}/google-sheet-".Str::uuid().'.csv';
-        Storage::disk('local')->put($path, $response->body());
-        session([
-            self::SESSION_PATH => $path,
-            self::SESSION_NAME => 'Google Sheet · '.($trip->cmr_number ?: 'Discharge'),
-            self::SESSION_TRIP_ID => $trip->id,
-        ]);
-
-        return ['path' => $path, 'original_name' => session(self::SESSION_NAME)];
     }
 
     public function forgetUpload(): void
@@ -261,7 +228,7 @@ class LandTripExcelImportService
         $parsed = $this->parseFile(Storage::disk('local')->path($path), $trip);
 
         return [
-            'original_name' => session(self::SESSION_NAME) ?: 'Google Sheet',
+            'original_name' => session(self::SESSION_NAME),
             'default_consignee' => $parsed['default_consignee'],
             'occupied_chassis' => array_keys($this->occupiedElsewhere($trip)),
             'company_chassis' => array_keys($this->occupiedOnCompany($trip)),
@@ -400,10 +367,6 @@ class LandTripExcelImportService
         $spreadsheet = IOFactory::load($absolutePath);
         $sheet = $spreadsheet->getSheetByName('Sorted Inventory') ?? $spreadsheet->getSheet(0);
         $rows = $sheet->toArray(null, true, true, false);
-
-        if ($this->looksLikeDischargeSheet($rows)) {
-            return $this->parseDischargeSheet($rows, $trip);
-        }
 
         $raw = [];
         foreach ($rows as $index => $row) {
@@ -551,80 +514,6 @@ class LandTripExcelImportService
         ];
     }
 
-    /** @param list<array<int, mixed>> $rows */
-    private function looksLikeDischargeSheet(array $rows): bool
-    {
-        foreach ($rows as $row) {
-            $cells = array_map(static fn ($value) => mb_strtolower(trim((string) ($value ?? ''))), $row);
-            if (in_array('vehicles', $cells, true) && in_array('vin', $cells, true) && in_array('bl', $cells, true)
-                && (in_array('company name', $cells, true) || in_array('konteyner no', $cells, true))) {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    /**
-     * The Discharge tab repeats a header for each shipment; spreadsheet merged cells leave
-     * consignee and destination blank on some vehicle rows, so carry those values forward.
-     * @param list<array<int, mixed>> $rows
-     */
-    private function parseDischargeSheet(array $rows, LandTrip $trip): array
-    {
-        $columns = null;
-        $consignee = null;
-        $destination = '';
-        $raw = [];
-
-        foreach ($rows as $rowIndex => $row) {
-            $cells = array_map(static fn ($value) => trim((string) ($value ?? '')), $row);
-            $lower = array_map(static fn ($value) => mb_strtolower($value), $cells);
-            if (in_array('vehicles', $lower, true) && in_array('vin', $lower, true) && in_array('bl', $lower, true)
-                && (in_array('company name', $lower, true) || in_array('konteyner no', $lower, true))) {
-                $columns = [];
-                foreach ($lower as $index => $value) {
-                    if (in_array($value, ['vehicles', 'vehicle'], true)) $columns['model'] = $index;
-                    if ($value === 'vin') $columns['vin'] = $index;
-                    if ($value === 'bl') $columns['cmr'] = $index;
-                    if (str_contains($value, 'konteyner')) $columns['container'] = $index;
-                    if ($value === 'company name') $columns['consignee'] = $index;
-                    if ($value === 'destination') $columns['destination'] = $index;
-                }
-                continue;
-            }
-
-            if (! $columns || ! isset($columns['vin'])) continue;
-            $value = static fn (string $key): string => trim((string) ($cells[$columns[$key]] ?? ''));
-            $vin = $value('vin');
-            if ($vin === '' || ! preg_match('/[A-Za-z0-9]{12,}/', $vin)) continue;
-
-            $consigneeCell = $value('consignee');
-            if ($consigneeCell !== '') $consignee = $consigneeCell;
-            $destinationCell = $value('destination');
-            if ($destinationCell !== '') $destination = $destinationCell;
-            $model = $value('model');
-            $extras = array_filter([$value('container') ? 'Container '.$value('container') : '', $destination ? 'Destination '.$destination : '']);
-            $description = trim($model.' '.implode(' · ', $extras));
-            $raw[] = [
-                'row_number' => $rowIndex + 1,
-                'model' => $model,
-                'description' => $description,
-                'notes' => $value('container') ? 'Container '.$value('container').($destination ? ' · Destination '.$destination : '') : ($destination ? 'Destination '.$destination : ''),
-                'cmr_waybill' => $value('cmr'),
-                'chassis_no' => $vin,
-                'consignee_name' => $consignee ?: ($trip->company?->name ?? 'Consignee'),
-                'status_text' => '', 'color' => '', 'year' => null,
-            ];
-        }
-
-        $evaluated = $this->evaluateRows($trip, $raw);
-        return [
-            'default_consignee' => $consignee ?: ($trip->company?->name ?? null),
-            ...$evaluated,
-        ];
-    }
-
     /**
      * @param  array<string, mixed>  $row
      */
@@ -751,7 +640,9 @@ class LandTripExcelImportService
 
         foreach ($cells as $index => $cell) {
             $key = $this->columnKey($cell);
-            if ($key !== null) $map[$key] = $index;
+            if ($key !== null) {
+                $map[$key] = $index;
+            }
         }
 
         return $map;
